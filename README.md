@@ -1,63 +1,31 @@
-# SE1.BlackwellFix
+# Blackwell Grass Fix
 
-Drop-in fix for the Space Engineers 1 grass crash on NVIDIA RTX 50 ("Blackwell") cards. There are no settings. Grass and moon rocks look and behave like vanilla, and the game's own grass draw distance and grass density options drive them. Density 0 still means no grass.
+If your Space Engineers crashes with `DXGI_ERROR_DEVICE_REMOVED` on an NVIDIA RTX 50 series card the moment you get near a planet, this is the fix. Install it and play with grass turned back on.
 
-## What it fixes
+There's nothing to set up. Grass, moon pebbles and rocks look and move the same as in the vanilla game, and the game's own grass density and draw distance options still work.
 
-Space Engineers generates grass with a DirectX 11 geometry shader that writes points through stream-output, then draws them with `DrawAuto` (`MyFoliageGeneratingPass` and `MyFoliageRenderingPass`, shader `Foliage/FoliageStreaming.hlsl`). Grass is the only user of that legacy path in the game. Blackwell DX11 drivers fail on it and remove the device, so the game dies with `DXGI_ERROR_DEVICE_REMOVED`. Setting grass density to 0 avoids the crash only because no grass is generated.
+## Why the game crashes
 
-The plugin keeps the whole vanilla foliage system and swaps out only the 3 calls that touch stream-output.
+Space Engineers builds its grass with an old DirectX 11 trick called stream-output, and grass is the only thing in the game that still uses it. The current drivers for RTX 50 cards fail on it, Windows resets the graphics card, and the game dies. Turning grass density down to 0 hides the problem because then no grass is built at all.
 
-1. Generation runs as a compute shader. It reads the voxel cell's vertex and index buffers and writes foliage points into a UAV buffer, counting them into indirect draw arguments.
-2. Rendering uses `DrawInstancedIndirect` with a vertex shader that builds each grass billboard or rock dome. The vanilla foliage pixel shader stays bound.
-3. No geometry shader, stream-output target or `DrawAuto` call is used anywhere.
+## What the plugin changes
 
-## How vanilla behaviour is reproduced
+The plugin swaps out only the three calls that use stream-output and leaves the rest of the game's grass system alone.
 
-Both new shaders `#include` the game's own `Content/Shaders` files at runtime and compile with the game's `d3dcompiler_47.dll`. The include handler turns the two vanilla geometry shaders into plain functions, so Keen's code runs unchanged. It replaces only the stream types, the `point` and `triangle` input modifiers and `[maxvertexcount]`.
+1. Grass placement now runs in a compute shader, using Keen's own placement code.
+2. Grass drawing uses a normal indirect draw instead of the old `DrawAuto` call.
+3. The game's own shader files are compiled into the new shaders when the game starts, so wind, fading, density and per-planet grass types all come from the game.
 
-| Vanilla behaviour | How it is kept |
-| --- | --- |
-| Density, density 0, per-material density | Vanilla CPU code is untouched (`MyFoliageComponent.FillStreams`, `GrassDensityFactor`, `FoliageMultiplier`). Vanilla still fills the foliage constant buffer, which the compute shader reads. With density 0 no stream buffer exists, so nothing is generated or drawn. |
-| Placement, spawn count per triangle, seeds | The vanilla `FoliageStreaming.hlsl` generation code runs once per voxel triangle. The compute shader rebuilds its 3 input vertices exactly as the voxel `FOLIAGE_STREAMING_PASS` vertex shader does. Position is `position * voxel_scale`, untranslated like vanilla, the normal is rotated by the object matrix, and the material weights come from `unpack_voxel_weights`. |
-| Grass types and textures per material | `MaterialFoliage.Type` selects the grass or rock vertex shader, like vanilla's 2 geometry shaders. The vanilla pixel shader, texture arrays and material table are bound by vanilla code. |
-| Draw distance, LOD, distance scaling, thinning | CPU culling (`GrassDrawDistance`, LOD limits) is untouched. The vanilla `Foliage.hlsl` per-point code runs inside the vertex shader, including the far clip, the size bump and the `GetSkip` thinning. |
-| Wind and bending | Vanilla `CalculateWindOffset` and the bend code run unchanged, driven by the frame's wind vector and time. |
-| Colour and lighting | The vanilla pixel shader writes the same GBuffer, so deferred lighting is the same. |
-| Shadows | Vanilla grass is drawn only in the main view and is not drawn into shadow maps. That is unchanged. |
-| Moon pebbles and rocks | Vanilla `RockFoliage.hlsli` `SpawnPebble` runs unchanged. It keeps the big and small stone split, the 7.5 m cull of small stones, `CalculateRockScale` and the dome shape. |
-| Render state | Vanilla `Begin` and `RecordCommands` still set render targets, no-cull rasterizer, depth and blend state, and constant buffers. The plugin binds only its vertex shader, point buffer and topology. |
+## Good to know
 
-The vertex shader runs the vanilla per-point code once per output vertex and keeps the one strip vertex it needs. Triangles are emitted as a list with the strip winding kept.
-
-Parity limits:
-
-- Vanilla writes points in triangle order, while the compute shader writes them in atomic order. Only the draw order of overlapping blades changes.
-- The packed point normal is decoded with a float division instead of the hardware UNORM conversion. The two values differ by about 1e-7, which is not visible.
-- The vanilla stream-output buffers are still allocated, because their pool owns the buffer lifetime. The plugin keeps a second buffer of the same size.
-
-When a foliage part produces more points than its buffer holds, the compute shader drops the extra points. The vertex shader also turns any instance past the buffer capacity into zero-area triangles, so stray blades never appear at the world origin.
+- Grass uses about twice as much video memory as before, because the game still sets aside its old buffers. On an RTX 50 card you won't notice it.
+- Overlapping blades can draw in a slightly different order than in vanilla. You can't see the difference.
+- If a game update changes the grass code, the plugin logs what's missing and steps aside so vanilla grass runs, instead of crashing.
 
 ## Install
 
-Install it through Pulsar, the Space Engineers 1 plugin loader, as a local or GitHub plugin. Pulsar supplies `0Harmony`.
+Enable **Blackwell Grass Fix** in [SE1 Plugin Loader](https://se1pl.dev/plugins/blackwell-grass-fix).
 
-To build it yourself:
+## License
 
-```
-dotnet build -c Release -p:Bin64="<SpaceEngineers>\Bin64"
-```
-
-`Bin64` defaults to `C:\Program Files (x86)\Steam\steamapps\common\SpaceEngineers\Bin64`.
-
-## Checking it works
-
-The game log (`%AppData%\SpaceEngineers\SpaceEngineers_*.log`) shows lines starting with `[SE1.BlackwellFix]`:
-
-- `20/20 reflection targets resolved`, then `Shaders compiled`, then `Active`. That means the fix is running.
-- A line listing missing targets, or a shader error, means a game update changed something. The plugin then patches nothing and vanilla grass runs as before.
-- `Runtime error, falling back to vanilla foliage` means an unexpected error happened while rendering. It also switches back to vanilla.
-
-## Reporting issues
-
-Open an issue with the full game log, your GPU and driver version, and the planet or moon where it happened. A screenshot comparing grass with and without the plugin helps for visual differences.
+MIT, by yellow51.
