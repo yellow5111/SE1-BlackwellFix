@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using System.Text.RegularExpressions;
 using HarmonyLib;
 using SharpDX.D3DCompiler;
@@ -71,6 +72,7 @@ namespace SE1.BlackwellFix
                 harmony.Patch(s_genRecordCommands, prefix: new HarmonyMethod(typeof(FoliageFix), nameof(GenPrefix)), transpiler: new HarmonyMethod(typeof(FoliageFix), nameof(GenTranspiler)));
                 harmony.Patch(s_renderRecordCommands, prefix: new HarmonyMethod(typeof(FoliageFix), nameof(RenderPrefix)), transpiler: new HarmonyMethod(typeof(FoliageFix), nameof(RenderTranspiler)));
                 harmony.Patch(s_disposeFoliageBuffer, postfix: new HarmonyMethod(typeof(FoliageFix), nameof(DisposeFoliageBufferPostfix)));
+                harmony.Patch(AccessTools.Method(s_genRecordCommands.DeclaringType, "Consume"), postfix: new HarmonyMethod(typeof(FoliageFix), nameof(ReadProbes)));
             }
             catch (Exception e)
             {
@@ -173,6 +175,56 @@ namespace SE1.BlackwellFix
             t_stream = stream;
         }
 
+        // Diagnostics: copies the first few generated draw arguments and points to staging buffers,
+        // read back on the render thread after the generating pass's command list has run.
+        private static int s_drawFound, s_drawMissing, s_probeCount;
+        private static readonly List<(Buffer Args, Buffer Points, string Info)> s_probes = new List<(Buffer, Buffer, string)>();
+
+        private static void Probe(DeviceContext context, Instances instances, int indexCount, int capacity, int[] strides, Format indexFormat)
+        {
+            if (Interlocked.Increment(ref s_probeCount) > 6)
+                return;
+            Buffer Staging(int size) => new Buffer(s_device, new BufferDescription(size, ResourceUsage.Staging, BindFlags.None, CpuAccessFlags.Read, ResourceOptionFlags.None, 0));
+            var args = Staging(16);
+            int bytes = Math.Min(64, capacity * 16);
+            var points = Staging(bytes);
+            context.CopyResource(instances.Args, args);
+            context.CopySubresourceRegion(instances.Points, 0, new ResourceRegion(0, 0, 0, bytes, 1, 1), points, 0);
+            string info = $"indices {indexCount}, capacity {capacity}, rock {instances.Rock}, strides {strides[0]}/{strides[1]}, {indexFormat}, mat {t_voxelMatId}";
+            lock (s_probes)
+                s_probes.Add((args, points, info));
+        }
+
+        private static void ReadProbes()
+        {
+            if (s_device == null)
+                return;
+            lock (s_probes)
+            {
+                foreach (var (args, points, info) in s_probes)
+                {
+                    try
+                    {
+                        var ctx = s_device.ImmediateContext;
+                        var a = ctx.MapSubresource(args, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+                        var arg = new int[4];
+                        System.Runtime.InteropServices.Marshal.Copy(a.DataPointer, arg, 0, 4);
+                        ctx.UnmapSubresource(args, 0);
+                        var p = ctx.MapSubresource(points, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+                        var pt = new float[Math.Min(16, points.Description.SizeInBytes / 4)];
+                        System.Runtime.InteropServices.Marshal.Copy(p.DataPointer, pt, 0, pt.Length);
+                        ctx.UnmapSubresource(points, 0);
+                        var first = pt.Length >= 4 ? $"({pt[0]:0.##}, {pt[1]:0.##}, {pt[2]:0.##}) packed {BitConverter.ToUInt32(BitConverter.GetBytes(pt[3]), 0):X8}" : "none";
+                        Log($"Probe: {info}; args {string.Join(",", arg)}; first point {first}");
+                    }
+                    catch (Exception e) { Log("Probe read failed: " + e.Message); }
+                    args.Dispose();
+                    points.Dispose();
+                }
+                s_probes.Clear();
+            }
+        }
+
         private static void DisposeFoliageBufferPostfix(object buffer)
         {
             if (buffer != null && s_instances.TryGetValue(buffer, out Instances instances))
@@ -211,7 +263,7 @@ namespace SE1.BlackwellFix
                 EnsureDevice(context);
                 context.InputAssembler.GetVertexBuffers(0, 2, vertexBuffers, strides, offsets);
                 context.InputAssembler.GetIndexBuffer(out indexBuffer, out Format indexFormat, out int indexOffset);
-                constants = context.VertexShader.GetConstantBuffers(0, 5);
+                constants = context.VertexShader.GetConstantBuffers(0, 8);
                 if (vertexBuffers[0] == null || vertexBuffers[1] == null || indexBuffer == null || strides[0] != 16 || strides[1] != 8
                     || offsets[0] != 0 || offsets[1] != 0 || indexOffset != 0 || (indexFormat != Format.R16_UInt && indexFormat != Format.R32_UInt))
                 {
@@ -236,6 +288,7 @@ namespace SE1.BlackwellFix
                 context.ComputeShader.SetShaderResources(0, 3, new ShaderResourceView[3]);
                 context.ComputeShader.SetUnorderedAccessViews(0, new UnorderedAccessView[2]);
                 context.ComputeShader.Set(null);
+                Probe(context, instances, indexCount, capacity, strides, indexFormat);
             }
             catch (Exception e)
             {
@@ -265,7 +318,12 @@ namespace SE1.BlackwellFix
             try
             {
                 object stream = t_stream;
-                if (stream == null || !s_instances.TryGetValue(stream, out Instances instances))
+                Instances instances = null;
+                bool found = stream != null && s_instances.TryGetValue(stream, out instances);
+                int n = found ? Interlocked.Increment(ref s_drawFound) : Interlocked.Increment(ref s_drawMissing);
+                if (n == 1 || n == 1000)
+                    Log($"Draw: found {s_drawFound}, missing {s_drawMissing}, stream {stream?.GetType().Name ?? "null"}");
+                if (!found)
                     return;
                 DeviceContext context = s_deviceContext(rc);
                 context.GeometryShader.Set(null);

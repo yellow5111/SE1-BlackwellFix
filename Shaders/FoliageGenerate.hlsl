@@ -37,7 +37,7 @@ FoliageStreamVertex LoadVertex(uint index)
     uint4 position = VoxelPositions[index];
     uint normal = VoxelNormals[index].x;
     FoliageStreamVertex v;
-    v.position = asfloat(position.xyz) * object_.voxel_scale + object_.voxel_offset;
+    v.position = asfloat(position.xyz) * object_.voxel_scale;
     v.normal = normalize(mul(unpack_normal(uint2(normal & 0xFFFF, normal >> 16)), (float3x3)get_object_matrix()));
     v.material_weights = unpack_voxel_weights(asint(position.w) >> 24);
     return v;
