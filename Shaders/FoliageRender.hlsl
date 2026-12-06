@@ -48,7 +48,8 @@ void __foliage_vertex_shader(uint vertexId : SV_VertexID, uint instanceId : SV_I
     FoliageStreamGeometryOutputVertex p = FoliagePoints[instanceId];
     uint4 bytes = (p.NormalSeedMaterialId >> uint4(0, 8, 16, 24)) & 0xFF;
     RenderingVertexOutput points[1];
-    points[0].position.xyz = mul(float4(p.position, 1), get_object_matrix()).xyz;
+    // The geometry shader skips points whose position.w is 0.
+    points[0].position = float4(mul(float4(p.position, 1), get_object_matrix()).xyz, 1);
     points[0].position.w = 1;
     points[0].InstancePosition = float4(p.position, 1);
     points[0].normal = normalize(UnpackNormal(bytes.xy / 255.0f));
